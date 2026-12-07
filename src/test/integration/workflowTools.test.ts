@@ -143,6 +143,76 @@ suite('Integration: workflowTools', function () {
 		assert.match(out, new RegExp(`Execution ${executionId}: \\d+ task\\(s\\), \\d+ failed`), out);
 	});
 
+	test('buddy_workflow_diagnose by workflowId + orgId queries a status the live enum accepts (#217)', async () => {
+		// Read-only regression guard: the latest-failed lookup used to send status
+		// "FAILED", which the live enum rejects. Either outcome below proves the
+		// query was accepted; an enum error would throw instead.
+		const out = await runWorkflowTool(
+			{ tool: 'buddy_workflow_diagnose', args: { workflowId: WORKFLOW_ID, orgId: ORG_ID } },
+			deps,
+		);
+		assert.match(out, /^(Diagnosis for execution \S+:|No FAILED executions found for workflow)/, out);
+	});
+
+	test('buddy_workflow_diagnose by workflowId + orgId finds the latest failed run and its failing task (#217)', async function () {
+		if (process.env.REWST_TEST_WRITE !== '1') {
+			this.skip();
+		}
+		this.timeout(90000);
+		const name = '[RB TEST] #217 diagnose by workflow id';
+		const created = (await deps.execute(
+			'mutation ($workflow: WorkflowInput!) { createWorkflow(workflow: $workflow) { id } }',
+			{ workflow: { orgId: ORG_ID, name } },
+		)) as { data?: { createWorkflow?: { id?: string } }; errors?: unknown };
+		const wfId = created.data?.createWorkflow?.id;
+		assert.ok(wfId, `createWorkflow returned an id (${JSON.stringify(created.errors)})`);
+
+		try {
+			// A single task whose Jinja raises at render time, so the run fails deterministically.
+			await runWorkflowTool(
+				{
+					tool: 'buddy_workflow_edit',
+					args: {
+						workflowId: wfId,
+						workflowName: name,
+						orgId: ORG_ID,
+						orgName: ORG_ID,
+						operations: [
+							{
+								op: 'add_task',
+								name: 'boom',
+								action: 'transforms.set_variable',
+								input: { params: { text: '{{ 1 / 0 }}' } },
+								publishResultAs: 'boom_result',
+							},
+						],
+					},
+				},
+				deps,
+			);
+
+			const run = await runWorkflowTool(
+				{ tool: 'buddy_workflow_run', args: { workflowId: wfId, workflowName: name, orgId: ORG_ID } },
+				deps,
+			);
+			const runMatch = /finished: FAILED\. executionId: (\S+)/.exec(run);
+			assert.ok(runMatch, `the seeded run failed as intended:\n${run}`);
+			const failedExecutionId = runMatch[1];
+
+			const out = await runWorkflowTool(
+				{ tool: 'buddy_workflow_diagnose', args: { workflowId: wfId, orgId: ORG_ID } },
+				deps,
+			);
+			assert.ok(
+				out.startsWith(`Diagnosis for execution ${failedExecutionId}:`),
+				`diagnosed the run's failed execution:\n${out}`,
+			);
+			assert.match(out, /Failing task \(likely root cause\):[\s\S]*boom/, out);
+		} finally {
+			await deps.execute('mutation ($id: ID!) { deleteWorkflow(id: $id) }', { id: wfId });
+		}
+	});
+
 	test('buddy_workflow_get surfaces the org name for the approval args', async () => {
 		const summary = JSON.parse(
 			await runWorkflowTool(
