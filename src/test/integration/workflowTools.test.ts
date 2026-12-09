@@ -17,6 +17,31 @@ interface GraphSummary {
 	edges: { from: string; to: string[]; label?: string }[];
 }
 
+/**
+ * The test session builds its SDK straight from the token without storing a
+ * cookie in secrets, so session.rawGraphql can't read one. Run GraphQL with a
+ * direct authenticated fetch to the session's region, as the tool ultimately does.
+ */
+async function createLiveDeps(): Promise<GraphqlToolDeps> {
+	const session = await getTestSession();
+	const url = session.profile.region.graphqlUrl;
+	const token = getTestToken();
+	const cookie = token.includes('=') ? token : `appSession=${token}`;
+	return {
+		isEnabled: () => true,
+		confirmMutation: async () => true,
+		execute: async (query, variables) => {
+			const res = await fetch(url, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', cookie },
+				body: JSON.stringify({ query, variables }),
+			});
+			const body = (await res.json()) as { data?: unknown; errors?: unknown };
+			return { data: body.data, errors: body.errors };
+		},
+	};
+}
+
 suite('Integration: workflowTools', function () {
 	this.timeout(30000);
 
@@ -28,26 +53,7 @@ suite('Integration: workflowTools', function () {
 			this.skip();
 		}
 		initTestEnvironment();
-		// The test session builds its SDK straight from the token without storing a
-		// cookie in secrets, so session.rawGraphql can't read one. Run GraphQL with a
-		// direct authenticated fetch to the session's region, as the tool ultimately does.
-		const session = await getTestSession();
-		const url = session.profile.region.graphqlUrl;
-		const token = getTestToken();
-		const cookie = token.includes('=') ? token : `appSession=${token}`;
-		deps = {
-			isEnabled: () => true,
-			confirmMutation: async () => true,
-			execute: async (query, variables) => {
-				const res = await fetch(url, {
-					method: 'POST',
-					headers: { 'content-type': 'application/json', cookie },
-					body: JSON.stringify({ query, variables }),
-				});
-				const body = (await res.json()) as { data?: unknown; errors?: unknown };
-				return { data: body.data, errors: body.errors };
-			},
-		};
+		deps = await createLiveDeps();
 		// Confirm the configured workflow is reachable; otherwise skip the suite.
 		try {
 			const out = await runWorkflowTool(
@@ -434,6 +440,95 @@ suite('Integration: workflowTools', function () {
 					(wf.tags ?? []).some(t => t.id === tagId),
 					'tag left intact',
 				);
+		} finally {
+			await deps.execute('mutation ($id: ID!) { deleteWorkflow(id: $id) }', { id: wfId });
+		}
+	});
+});
+
+// Self-contained: these tests do not depend on the fixed sandbox workflow above,
+// so they run against any REWST_TEST_ORG_ID the token manages.
+suite('Integration: buddy_workflow_diagnose by workflowId (#217)', function () {
+	this.timeout(30000);
+
+	// A well-formed id that matches no workflow; the lookup still applies the status filter.
+	const UNUSED_WORKFLOW_ID = '00000000-0000-7000-8000-000000000217';
+	let deps: GraphqlToolDeps;
+
+	suiteSetup(async function () {
+		if (!hasTestToken()) {
+			this.skip();
+		}
+		initTestEnvironment();
+		deps = await createLiveDeps();
+	});
+
+	test('buddy_workflow_diagnose by workflowId + orgId queries a status the live enum accepts (#217)', async () => {
+		// Read-only regression guard: the latest-failed lookup used to send status
+		// "FAILED", which the live enum rejects. A workflow id with no executions
+		// still sends the status filter, so a clean empty result proves the value was
+		// accepted; an enum error would throw instead.
+		const out = await runWorkflowTool(
+			{ tool: 'buddy_workflow_diagnose', args: { workflowId: UNUSED_WORKFLOW_ID, orgId: ORG_ID } },
+			deps,
+		);
+		assert.match(out, /^No FAILED executions found for workflow/, out);
+	});
+
+	test('buddy_workflow_diagnose by workflowId + orgId finds the latest failed run and its failing task (#217)', async function () {
+		if (process.env.REWST_TEST_WRITE !== '1') {
+			this.skip();
+		}
+		this.timeout(90000);
+		const name = '[RB TEST] #217 diagnose by workflow id';
+		const created = (await deps.execute(
+			'mutation ($workflow: WorkflowInput!) { createWorkflow(workflow: $workflow) { id } }',
+			{ workflow: { orgId: ORG_ID, name } },
+		)) as { data?: { createWorkflow?: { id?: string } }; errors?: unknown };
+		const wfId = created.data?.createWorkflow?.id;
+		assert.ok(wfId, `createWorkflow returned an id (${JSON.stringify(created.errors)})`);
+
+		try {
+			// A single task whose Jinja raises at render time, so the run fails deterministically.
+			await runWorkflowTool(
+				{
+					tool: 'buddy_workflow_edit',
+					args: {
+						workflowId: wfId,
+						workflowName: name,
+						orgId: ORG_ID,
+						orgName: ORG_ID,
+						operations: [
+							{
+								op: 'add_task',
+								name: 'boom',
+								action: 'transforms.set_variable',
+								input: { params: { text: '{{ 1 / 0 }}' } },
+								publishResultAs: 'boom_result',
+							},
+						],
+					},
+				},
+				deps,
+			);
+
+			const run = await runWorkflowTool(
+				{ tool: 'buddy_workflow_run', args: { workflowId: wfId, workflowName: name, orgId: ORG_ID } },
+				deps,
+			);
+			const runMatch = /finished: FAILED\. executionId: (\S+)/.exec(run);
+			assert.ok(runMatch, `the seeded run failed as intended:\n${run}`);
+			const failedExecutionId = runMatch[1];
+
+			const out = await runWorkflowTool(
+				{ tool: 'buddy_workflow_diagnose', args: { workflowId: wfId, orgId: ORG_ID } },
+				deps,
+			);
+			assert.ok(
+				out.startsWith(`Diagnosis for execution ${failedExecutionId}:`),
+				`diagnosed the run's failed execution:\n${out}`,
+			);
+			assert.match(out, /Failing task \(likely root cause\):[\s\S]*boom/, out);
 		} finally {
 			await deps.execute('mutation ($id: ID!) { deleteWorkflow(id: $id) }', { id: wfId });
 		}
